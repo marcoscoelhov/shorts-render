@@ -1,0 +1,2385 @@
+Baseado no briefing anexado .
+
+# Especificação Harness Engineering — App de geração de YouTube Shorts por IA (MVP)
+
+## Convenções desta especificação
+
+* **MUST** = obrigatório para o MVP.
+* **SHOULD** = recomendado; pode ser adiado sem quebrar o MVP.
+* **MAY** = opcional.
+* **Aggregate root** do domínio = `job`.
+* Todo artefato persistido MUST ter `schema_version`, `job_id`, `created_at`, `content_hash`.
+
+---
+
+## 1. Product Intent
+
+### Problema que o sistema resolve
+
+Criar Shorts de curiosidades manualmente é lento, inconsistente e depende de várias ferramentas desconectadas. O sistema resolve isso convertendo um **nicho + tema** em um **vídeo curto final** com roteiro, cenas, imagens, narração, legendas e renderização, mantendo coerência ponta a ponta.
+
+### Usuário principal
+
+Operador único ou pequeno time editorial que quer produzir Shorts com alta cadência, revisar rapidamente e publicar fora do sistema.
+
+### Objetivo operacional do MVP
+
+Receber uma solicitação de tema, executar um pipeline automatizado e entregar um job em estado **`waiting_review`** com:
+
+* roteiro final,
+* plano de cenas,
+* asset selecionado por cena,
+* áudio de narração,
+* legendas sincronizadas,
+* vídeo MP4 vertical pronto para revisão.
+
+### Restrições do MVP
+
+* Nicho inicial fixo por configuração: **curiosidades**.
+* Sem motion design complexo.
+* Sem publicação automática no YouTube.
+* Sem fact-checking web nativo no pipeline.
+* Revisão humana é obrigatória antes de considerar o job concluído.
+* A prioridade é **coerência**, não sofisticação visual.
+
+### Critérios de sucesso do produto
+
+O MVP é considerado bem-sucedido quando:
+
+* **>= 80%** dos jobs válidos chegam a `waiting_review` sem intervenção técnica.
+* **>= 70%** dos jobs em `waiting_review` são aprovados na primeira revisão humana.
+* **>= 90%** dos vídeos aprovados respeitam duração entre **25 e 45 s**.
+* **100%** dos vídeos aprovados saem em **1080x1920**, com áudio audível e legendas legíveis.
+* **>= 90%** das cenas têm `asset_semantic_score >= 0.80`.
+
+---
+
+## 2. System Boundary
+
+### Dentro do escopo
+
+* Receber `topic_request`.
+* Planejar tema e ângulo.
+* Gerar roteiro curto orientado à retenção.
+* Evitar repetição de temas já usados.
+* Quebrar o roteiro em cenas.
+* Gerar imagem por IA por cena.
+* Fazer fallback para banco gratuito.
+* Selecionar o melhor asset por cena.
+* Gerar narração em pt-BR.
+* Gerar/alinhar legendas.
+* Compor o vídeo final.
+* Persistir artefatos e logs.
+* Exibir tudo em um hub web privado para revisão humana.
+* Expor o hub remotamente apenas pela tailnet Tailscale.
+
+### Fora do escopo
+
+* Publicação automática em YouTube.
+* Otimização por performance real pós-publicação.
+* Fact-checking web automático.
+* Geração de vídeo com motion/avatars.
+* Edição humana inline do vídeo.
+* Gestão multiusuário complexa com RBAC interno.
+* Multi-tenant.
+
+### Dependências externas
+
+* Provedor LLM para planejamento, script, scoring e avaliação.
+* Provedor de geração de imagem.
+* Pexels API para fallback visual.
+* Edge TTS para voz.
+* FFmpeg para composição.
+* Tailscale para acesso privado remoto.
+* PostgreSQL para metadados e fila.
+* Filesystem local para blobs.
+
+### Componentes substituíveis no futuro
+
+* `LLMProvider`
+* `ImageProvider`
+* `StockProvider`
+* `TTSProvider`
+* `SubtitleAlignerStrategy`
+* `StorageProvider`
+* `RenderEngine`
+* `ReviewHubFrontend`
+
+### Arquitetura escolhida
+
+O sistema será um **monólito modular com worker separado**:
+
+* **API/Hub**: recebe jobs, serve UI e artefatos.
+* **Worker**: executa o pipeline.
+* **PostgreSQL**: metadados, estado do job, eventos, histórico, vetores.
+* **Filesystem local**: imagens, áudio, vídeos, logs brutos.
+* **Tailscale na máquina host**: expõe apenas o hub.
+
+Essa arquitetura minimiza custo operacional e evita a complexidade prematura de microserviços.
+
+---
+
+## 3. End-to-End Pipeline
+
+## 3.1 Entrada do job
+
+**Input**
+
+* `topic_request`
+
+**Processamento**
+
+* Validar schema.
+* Aplicar defaults.
+* Sanitizar texto.
+* Rodar moderação de texto no input do usuário e nos prompts gerados para imagem. A API de moderação da OpenAI suporta texto/imagem e é gratuita, então ela entra como gate barato antes de enviar conteúdo a outros módulos. ([OpenAI Plataforma][1])
+
+**Output**
+
+* `job`
+* snapshot do `topic_request`
+* evento `job.created`
+
+**Falhas esperadas**
+
+* payload inválido
+* nicho não suportado
+* tema vazio
+* input bloqueado por moderação
+
+**Fallback**
+
+* preencher defaults
+* normalizar idioma para `pt-BR`
+* se moderação falhar por indisponibilidade, 1 retry; se persistir, job falha
+
+**Qualidade mínima**
+
+* schema válido
+* nicho suportado
+* idioma definido
+* tema com pelo menos 3 caracteres úteis
+
+---
+
+## 3.2 Geração do tema/ângulo
+
+**Input**
+
+* `topic_request`
+* histórico recente
+* `prompt_profile`
+
+**Processamento**
+
+* Topic Planner propõe ângulo específico e promessa de curiosidade.
+* Repetition Guard faz checagem de similaridade de tema antes do roteiro.
+
+**Output**
+
+* `topic_plan` interno persistido no `job.context`
+
+**Falhas esperadas**
+
+* JSON inválido do modelo
+* ângulo genérico
+* similaridade alta com histórico
+
+**Fallback**
+
+* retry com prompt mais restritivo
+* se similaridade alta, gerar novo ângulo para o mesmo tema
+* máximo 3 tentativas
+
+**Qualidade mínima**
+
+* um sujeito principal claro
+* um ângulo específico
+* `topic_similarity_max < 0.82`
+
+---
+
+## 3.3 Geração do roteiro
+
+**Input**
+
+* `topic_plan`
+* `prompt_profile`
+* histórico de repetição
+* constraints virais
+
+**Processamento**
+
+* Script Generator produz roteiro estruturado.
+* Repetition Guard roda novamente sobre hook, título e corpo.
+* Script QA aplica checks objetivos e judge score.
+
+**Output**
+
+* `script`
+
+**Falhas esperadas**
+
+* formato inválido
+* duração estimada fora da faixa
+* hook fraco
+* repetição de ganchos
+* densidade baixa
+
+**Fallback**
+
+* retry com instruções corretivas automáticas
+* reduzir comprimento
+* reforçar hook
+* remover frases repetidas
+* máximo 3 tentativas
+
+**Qualidade mínima**
+
+* duração estimada entre **28 e 42 s**
+* `hook_score >= 0.80`
+* `avg_words_per_sentence <= 14`
+* `script_repetition_score < 0.88`
+
+---
+
+## 3.4 Segmentação em cenas
+
+**Input**
+
+* `script`
+
+**Processamento**
+
+* Scene Planner divide o roteiro em 5–8 cenas.
+* Cada cena recebe:
+
+  * texto/narração correspondente,
+  * `token_start` / `token_end`,
+  * intenção visual,
+  * prompt de imagem,
+  * queries de fallback.
+
+**Output**
+
+* `scene_plan`
+
+**Falhas esperadas**
+
+* cenas sem cobertura total do texto
+* cena abstrata demais
+* duração mal distribuída
+
+**Fallback**
+
+* regenerar plano mantendo o mesmo roteiro
+* fundir ou dividir cenas automaticamente
+
+**Qualidade mínima**
+
+* **5 a 8** cenas
+* cobertura de **100%** dos tokens do roteiro
+* cada cena com `visual_intent`, `image_prompt`, `fallback_queries`
+
+---
+
+## 3.5 Geração ou seleção de imagens
+
+**Input**
+
+* `scene_plan`
+* `style_pack`
+
+**Processamento**
+
+1. `Image Generator` cria 1–3 stills por cena.
+2. `Asset Selector` avalia coerência.
+3. Se falhar, `Stock Image Resolver` consulta Pexels.
+4. `Asset Selector` escolhe o melhor asset final.
+
+A OpenAI recomenda a **Image API** para geração unitária de imagens, e a documentação atual lista saída portrait `1024x1536` com controle de qualidade; isso encaixa diretamente em stills por cena. A mesma documentação também confirma suporte a `gpt-image` para geração/edição. ([OpenAI Plataforma][2])
+
+O fallback de stock usa a Pexels API, que é JSON/REST, aceita `orientation=portrait` e `locale=pt-BR`; a documentação também pede um link proeminente para o Pexels quando a API é usada. ([Pexels][3])
+
+**Output**
+
+* `scene_asset` por cena
+* `fallback_event` quando houver troca IA -> stock
+
+**Falhas esperadas**
+
+* timeout de imagem IA
+* imagem incoerente
+* texto/watermark
+* crop ruim
+* nenhum resultado no Pexels
+
+**Fallback**
+
+* retry com prompt mutado
+* fallback para Pexels
+* se ainda falhar, job falha
+
+**Qualidade mínima**
+
+* `asset_semantic_score >= 0.80`
+* `asset_total_score >= 0.75`
+* sem watermark/texto
+* croppável para 9:16 com upscaling <= 15%
+
+---
+
+## 3.6 Geração da narração
+
+**Input**
+
+* `script.full_narration`
+* configuração de voz
+
+**Processamento**
+
+* TTS Generator chama Edge TTS com `pt-BR-FranciscaNeural`.
+* Persistir áudio original e versão normalizada para render.
+
+O projeto `edge-tts` suporta gerar mídia e subtítulos no mesmo fluxo (`--write-media`, `--write-subtitles`), e a lista oficial de vozes do Azure Speech inclui `pt-BR-FranciscaNeural`. ([GitHub][4])
+
+**Output**
+
+* `narration_asset`
+
+**Falhas esperadas**
+
+* falha de rede
+* áudio vazio
+* duração fora da faixa
+* provider error
+
+**Fallback**
+
+* retry idêntico 1 vez
+* retry com texto sanitizado 1 vez
+* se ainda falhar, job falha
+
+**Qualidade mínima**
+
+* duração real entre **25 e 45 s**
+* áudio não vazio
+* pico < 0 dBFS
+* inteligibilidade subjetiva mínima confirmada por detector simples de silêncio/energia
+
+---
+
+## 3.7 Alinhamento e geração de legendas
+
+**Input**
+
+* `script`
+* `narration_asset`
+* SRT nativo do TTS, quando disponível
+
+**Processamento**
+
+* Parsear SRT nativo do TTS.
+* Normalizar tokens do roteiro e das legendas.
+* Alinhar tokens sequencialmente.
+* Gerar `subtitle_track` interno.
+* Converter para `.ass` estilizado para render.
+
+**Output**
+
+* `subtitle_track`
+
+**Falhas esperadas**
+
+* SRT ausente
+* SRT malformado
+* cobertura parcial do texto
+* drift excessivo
+
+**Fallback**
+
+* reexecutar TTS
+* se o segundo SRT falhar, rodar alinhamento por ASR de fallback no áudio sintetizado
+* se `coverage < 95%` ou drift estourar, job falha
+
+**Qualidade mínima**
+
+* cobertura textual >= **99%**
+* `p95_drift_ms <= 150`
+* `max_drift_ms <= 300`
+* no máximo 2 linhas por cue
+
+---
+
+## 3.8 Composição e renderização do vídeo
+
+**Input**
+
+* `scene_plan`
+* assets finais
+* `narration_asset`
+* `subtitle_track`
+
+**Processamento**
+
+* Normalizar imagens.
+* Montar timeline por cena.
+* Aplicar legendas.
+* Multiplexar áudio.
+* Renderizar MP4 final.
+
+**Output**
+
+* `render_output`
+
+**Falhas esperadas**
+
+* asset corrompido
+* erro de ffmpeg
+* mismatch entre duração do áudio e timeline
+* legendas fora da safe area
+
+**Fallback**
+
+* normalização adicional do asset
+* fallback de fonte para legenda
+* 1 retry de render completo
+
+**Qualidade mínima**
+
+* resolução **1080x1920**
+* codec **H.264 + AAC**
+* duração = áudio ± **0.2 s**
+* arquivo reproduzível
+
+---
+
+## 3.9 Armazenamento de artefatos
+
+**Input**
+
+* todos os artefatos e logs
+
+**Processamento**
+
+* salvar blobs em disco
+* salvar metadados no banco
+* calcular checksums
+
+**Output**
+
+* URIs internas dos artefatos
+* índices para o hub
+
+**Falhas esperadas**
+
+* erro de disco
+* checksum inconsistente
+
+**Fallback**
+
+* retry de IO
+* se checksum divergir, descartar e regravar uma vez
+
+**Qualidade mínima**
+
+* checksum válido
+* paths versionados
+* leitura imediata pelo hub
+
+---
+
+## 3.10 Publicação no hub de revisão
+
+**Input**
+
+* `job` + artefatos persistidos
+
+**Processamento**
+
+* indexar job na lista
+* montar página de detalhe
+* exibir status e artefatos
+
+**Output**
+
+* job em `waiting_review`
+
+**Falhas esperadas**
+
+* algum artefato indisponível
+* erro de indexação
+
+**Fallback**
+
+* placeholder + auto-refresh
+* rebuild da visão materializada do job
+
+**Qualidade mínima**
+
+* todos os artefatos principais acessíveis na página do job
+* logs e fallbacks visíveis
+
+---
+
+## 4. Module Contracts
+
+## 4.1 Topic Planner
+
+* **Responsabilidade**: transformar pedido em tema/ângulo concreto.
+* **Entradas**:
+
+  * `{ job_id, topic_request, niche_pack, recent_topic_summaries[] }`
+* **Saídas**:
+
+  * `{ topic_id, canonical_topic, angle, title_candidates[], hook_promise, entities[], search_terms[] }`
+* **Formato esperado**:
+
+  * `canonical_topic: string`
+  * `angle: string`
+  * `title_candidates: string[3..5]`
+  * `entities: string[]`
+* **Invariantes**:
+
+  * um único assunto central
+  * linguagem do output = idioma do job
+  * `angle` não pode ser genérico
+* **Dependências**: LLM structured output
+* **Falhas recuperáveis**: JSON inválido, falta de especificidade, repetição
+* **Falhas fatais**: nenhuma proposta única após 3 tentativas
+* **Critérios de aceite**:
+
+  * `canonical_topic` preenchido
+  * `title_candidates >= 3`
+  * `topic_uniqueness_pass = true`
+
+## 4.2 Script Generator
+
+* **Responsabilidade**: gerar o roteiro final orientado à retenção.
+* **Entradas**:
+
+  * `{ job_id, topic_plan, prompt_profile, forbidden_patterns[], recent_hooks[] }`
+* **Saídas**:
+
+  * `{ script_id, title, hook, body_beats[], ending, cta, full_narration, estimated_duration_sec, key_facts[], token_count }`
+* **Formato esperado**:
+
+  * `body_beats: array` ordenado
+  * `full_narration: string`
+  * `estimated_duration_sec: number`
+* **Invariantes**:
+
+  * narrativa linear
+  * sem instruções de câmera
+  * texto pronunciável
+* **Dependências**: LLM structured output
+* **Falhas recuperáveis**: hook fraco, duração errada, baixa densidade
+* **Falhas fatais**: schema inválido após 3 retries
+* **Critérios de aceite**:
+
+  * todas as constraints do item 7
+  * `script_gate_pass = true`
+
+## 4.3 Repetition Guard
+
+* **Responsabilidade**: impedir repetição de tema, hook e estrutura recente.
+* **Entradas**:
+
+  * `{ candidate_texts[], historical_embeddings[], lexical_index }`
+* **Saídas**:
+
+  * `{ pass, topic_similarity_max, hook_similarity_max, repeated_ngrams[], rewrite_hints[] }`
+* **Formato esperado**:
+
+  * similaridades em `0..1`
+* **Invariantes**:
+
+  * mesma estratégia de normalização para histórico e candidato
+* **Dependências**: embeddings + pgvector
+* **Falhas recuperáveis**: embedding timeout, histórico indisponível
+* **Falhas fatais**: histórico corrompido
+* **Critérios de aceite**:
+
+  * `topic_similarity_max < 0.82`
+  * `hook_similarity_max < 0.88`
+
+## 4.4 Scene Planner
+
+* **Responsabilidade**: mapear roteiro em cenas renderizáveis.
+* **Entradas**:
+
+  * `{ script, target_scene_count, style_pack }`
+* **Saídas**:
+
+  * `{ scene_plan_id, scenes[] }`
+* **Formato esperado por cena**:
+
+  * `{ scene_id, order, narration_text, token_start, token_end, estimated_duration_sec, visual_intent, primary_subject, image_prompt, fallback_queries[] }`
+* **Invariantes**:
+
+  * cobertura total dos tokens
+  * ordem preservada
+  * duração positiva
+* **Dependências**: LLM structured output
+* **Falhas recuperáveis**: cobertura incompleta, cenas pobres visualmente
+* **Falhas fatais**: incapacidade de produzir plano cobrindo 100% do texto
+* **Critérios de aceite**:
+
+  * 5–8 cenas
+  * nenhuma cena sem `visual_intent`
+
+## 4.5 Image Generator
+
+* **Responsabilidade**: gerar assets IA por cena.
+* **Entradas**:
+
+  * `{ scene, style_pack, image_generation_config }`
+* **Saídas**:
+
+  * `{ candidates: scene_asset[] }`
+* **Formato esperado**:
+
+  * cada candidato com `provider="ai"`, `uri`, `width`, `height`, `prompt_snapshot`
+* **Invariantes**:
+
+  * formato portrait ou crop-safe
+  * sem texto proposital
+* **Dependências**: OpenAI Image API
+* **Falhas recuperáveis**: timeout, recusa de segurança, baixa qualidade
+* **Falhas fatais**: nenhuma; o módulo pode devolver vazio e deixar o fallback assumir
+* **Critérios de aceite**:
+
+  * pelo menos um candidato ou emissão de `fallback_event`
+
+## 4.6 Stock Image Resolver
+
+* **Responsabilidade**: buscar fallback no Pexels.
+* **Entradas**:
+
+  * `{ scene, fallback_queries[], locale, orientation }`
+* **Saídas**:
+
+  * `{ candidates: scene_asset[] }`
+* **Formato esperado**:
+
+  * cada asset com `provider="pexels"`, `source_url`, `attribution`, `license_note`
+* **Invariantes**:
+
+  * `orientation="portrait"` por padrão
+* **Dependências**: Pexels API
+* **Falhas recuperáveis**: rate limit, timeout
+* **Falhas fatais**: nenhuma; pode retornar vazio
+* **Critérios de aceite**:
+
+  * assets incluem metadados de atribuição
+
+## 4.7 Asset Selector
+
+* **Responsabilidade**: escolher o melhor asset por cena.
+* **Entradas**:
+
+  * `{ scene, candidates[] }`
+* **Saídas**:
+
+  * `{ selected_asset, rejected_assets[], scoring_breakdown }`
+* **Formato esperado**:
+
+  * `scoring_breakdown = { semantic_match, subject_salience, style_match, crop_fit, text_penalty, watermark_penalty, total_score }`
+* **Invariantes**:
+
+  * um único selecionado
+  * justificativa para rejeição dos demais
+* **Dependências**: scorer multimodal + heurísticas
+* **Falhas recuperáveis**: scorer indisponível
+* **Falhas fatais**: todos abaixo do threshold
+* **Critérios de aceite**:
+
+  * `semantic_match >= 0.80`
+  * `total_score >= 0.75`
+
+## 4.8 TTS Generator
+
+* **Responsabilidade**: sintetizar a narração.
+* **Entradas**:
+
+  * `{ full_narration, voice="pt-BR-FranciscaNeural", rate, pitch, volume }`
+* **Saídas**:
+
+  * `{ narration_id, audio_uri, raw_subtitles_uri?, duration_ms, provider_metadata }`
+* **Formato esperado**:
+
+  * `audio_uri` obrigatório
+  * `raw_subtitles_uri` preferencial
+* **Invariantes**:
+
+  * voz fixa do MVP
+  * ordem do texto preservada
+* **Dependências**: Edge TTS
+* **Falhas recuperáveis**: erro de rede, timeout
+* **Falhas fatais**: sem áudio após 2 retries
+* **Critérios de aceite**:
+
+  * duração dentro da faixa
+  * arquivo reproduzível
+
+## 4.9 Subtitle Aligner
+
+* **Responsabilidade**: gerar track de legenda sincronizada.
+* **Entradas**:
+
+  * `{ script, narration_asset, raw_subtitles_uri? }`
+* **Saídas**:
+
+  * `{ subtitle_id, items[], coverage_ratio, p95_drift_ms, max_drift_ms }`
+* **Formato esperado por item**:
+
+  * `{ idx, start_ms, end_ms, text, token_start, token_end }`
+* **Invariantes**:
+
+  * cues ordenados e não sobrepostos
+* **Dependências**: parser de SRT, ffprobe, fallback ASR
+* **Falhas recuperáveis**: parse inválido, cobertura incompleta
+* **Falhas fatais**: drift acima do limite
+* **Critérios de aceite**:
+
+  * `coverage_ratio >= 0.99`
+  * `p95_drift_ms <= 150`
+
+## 4.10 Video Composer
+
+* **Responsabilidade**: compor o vídeo final.
+* **Entradas**:
+
+  * `{ scene_plan, selected_assets[], narration_asset, subtitle_track, render_profile }`
+* **Saídas**:
+
+  * `{ render_id, video_uri, poster_uri, duration_ms, resolution, ffmpeg_log_uri }`
+* **Formato esperado**:
+
+  * `resolution="1080x1920"`
+  * `container="mp4"`
+* **Invariantes**:
+
+  * vídeo vertical
+  * áudio único
+  * legendas burnt-in
+* **Dependências**: FFmpeg
+* **Falhas recuperáveis**: asset incompatível, fonte ausente
+* **Falhas fatais**: erro de render após 1 retry
+* **Critérios de aceite**:
+
+  * play válido
+  * duração alinhada ao áudio
+
+## 4.11 Job Orchestrator
+
+* **Responsabilidade**: controlar estado, retries, resume, timeouts e rastreabilidade.
+* **Entradas**:
+
+  * `{ job_id }`
+* **Saídas**:
+
+  * `{ job_state_updates[], step_executions[], fallback_events[], error_logs[] }`
+* **Formato esperado**:
+
+  * `step_execution = { step_name, attempt, status, input_hash, output_refs[], started_at, finished_at }`
+* **Invariantes**:
+
+  * apenas um lease ativo por job
+  * estados terminais imutáveis
+* **Dependências**: Postgres, worker runtime
+* **Falhas recuperáveis**: crash de worker, timeout transitório
+* **Falhas fatais**: schema do job inválido
+* **Critérios de aceite**:
+
+  * cada transição válida
+  * resume correto após crash
+
+## 4.12 Review Hub
+
+* **Responsabilidade**: permitir revisão humana e diagnóstico.
+* **Entradas**:
+
+  * `{ filters }` ou `{ job_id }`
+* **Saídas**:
+
+  * lista de jobs, detalhe do job, ações de review
+* **Formato esperado**:
+
+  * páginas HTML SSR e endpoints JSON de apoio
+* **Invariantes**:
+
+  * renderiza apenas artefatos persistidos
+* **Dependências**: API, storage
+* **Falhas recuperáveis**: artefato ainda não disponível
+* **Falhas fatais**: job inexistente
+* **Critérios de aceite**:
+
+  * todos os artefatos principais visíveis
+
+## 4.13 Storage Layer
+
+* **Responsabilidade**: persistência de blobs e metadados.
+* **Entradas**:
+
+  * `{ artifact_kind, bytes|json, metadata }`
+* **Saídas**:
+
+  * `{ artifact_uri, content_hash, size_bytes }`
+* **Formato esperado**:
+
+  * URIs internas estáveis
+* **Invariantes**:
+
+  * escrita idempotente por `content_hash`
+* **Dependências**: filesystem local + Postgres
+* **Falhas recuperáveis**: erro de IO
+* **Falhas fatais**: checksum mismatch
+* **Critérios de aceite**:
+
+  * leitura retorna o mesmo hash gravado
+
+## 4.14 Tailscale Access Layer
+
+* **Responsabilidade**: expor o hub apenas na tailnet.
+* **Entradas**:
+
+  * `{ local_port, node_hostname, access_policy }`
+* **Saídas**:
+
+  * `{ tailnet_url, identity_headers, access_logs }`
+* **Formato esperado**:
+
+  * `tailnet_url = "https://<hostname>.<tailnet>.ts.net"`
+* **Invariantes**:
+
+  * app escuta em loopback
+  * sem exposição pública
+* **Dependências**: Tailscale Serve + grants
+* **Falhas recuperáveis**: Serve parado
+* **Falhas fatais**: máquina fora da tailnet
+* **Critérios de aceite**:
+
+  * acesso remoto privado funcional
+  * internet pública sem acesso
+
+---
+
+## 5. Data Contracts
+
+### Convenções gerais
+
+* `uuid`: UUIDv7 string
+* `timestamp`: ISO-8601 UTC
+* `uri`: caminho interno relativo ou URI `file://`
+* `json`: objeto serializado
+* `schema_version`: semver
+* `job_id` é o root id
+
+### 5.1 `job` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version: string`
+* `job_id: uuid`
+* `status: enum["queued","running","waiting_review","approved","rejected","failed","cancelled"]`
+* `current_step: string|null`
+* `niche_id: string`
+* `language: string`
+* `target_duration_sec: int`
+* `topic_request_id: uuid`
+* `created_at: timestamp`
+* `updated_at: timestamp`
+
+**Opcionais**
+
+* `retry_of_job_id: uuid|null`
+* `review_state: enum|null`
+* `failure_reason: string|null`
+* `quality_summary: json`
+* `artifact_index: json`
+
+**Relacionamentos**
+
+* 1:1 com `topic_request`
+* 1:1 com `script`
+* 1:1 com `scene_plan`
+* 1:1 com `narration_asset`
+* 1:1 com `subtitle_track`
+* 1:1 com `render_output`
+* 1:N com `review_record`, `fallback_event`, `error_log`
+
+### 5.2 `topic_request` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `topic_request_id`
+* `job_id`
+* `niche_id: string`
+* `seed_theme: string`
+* `language: string`
+* `target_duration_sec: int`
+
+**Opcionais**
+
+* `tone: string`
+* `cta_style: string`
+* `notes: string`
+* `requested_angle: string|null`
+
+### 5.3 `script` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `script_id`
+* `job_id`
+* `title: string`
+* `hook: string`
+* `body_beats: string[]`
+* `ending: string`
+* `full_narration: string`
+* `estimated_duration_sec: number`
+* `token_count: int`
+* `language: string`
+
+**Opcionais**
+
+* `cta: string|null`
+* `key_facts: string[]`
+* `qa_metrics: json`
+* `prompt_version: string`
+
+### 5.4 `scene_plan` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `scene_plan_id`
+* `job_id`
+* `scene_count: int`
+* `scenes: json[]`
+
+**Campos obrigatórios por cena**
+
+* `scene_id: uuid`
+* `order: int`
+* `narration_text: string`
+* `token_start: int`
+* `token_end: int`
+* `estimated_duration_sec: number`
+* `visual_intent: enum`
+* `primary_subject: string`
+* `image_prompt: string`
+* `fallback_queries: string[]`
+
+**Opcionais por cena**
+
+* `actual_start_ms: int|null`
+* `actual_end_ms: int|null`
+
+### 5.5 `scene_asset` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `asset_id`
+* `job_id`
+* `scene_id`
+* `provider: enum["ai","pexels"]`
+* `kind: enum["image"]`
+* `uri: uri`
+* `width: int`
+* `height: int`
+* `selected: bool`
+* `scores: json`
+* `created_at`
+
+**Opcionais**
+
+* `source_url: string|null`
+* `attribution: string|null`
+* `license_note: string|null`
+* `prompt_snapshot: string|null`
+* `rejection_reason: string|null`
+
+### 5.6 `narration_asset` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `narration_id`
+* `job_id`
+* `provider: string`
+* `voice: string`
+* `audio_uri: uri`
+* `duration_ms: int`
+* `sample_rate_hz: int`
+* `channels: int`
+* `created_at`
+
+**Opcionais**
+
+* `normalized_audio_uri: uri|null`
+* `raw_subtitles_uri: uri|null`
+* `loudness_lufs: number|null`
+* `provider_metadata: json`
+
+### 5.7 `subtitle_track` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `subtitle_id`
+* `job_id`
+* `format: enum["internal","srt","ass"]`
+* `items: json[]`
+* `coverage_ratio: number`
+* `p95_drift_ms: int`
+* `max_drift_ms: int`
+
+**Obrigatórios por item**
+
+* `idx: int`
+* `start_ms: int`
+* `end_ms: int`
+* `text: string`
+* `token_start: int`
+* `token_end: int`
+
+### 5.8 `render_output` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `render_id`
+* `job_id`
+* `video_uri: uri`
+* `duration_ms: int`
+* `resolution: string`
+* `video_codec: string`
+* `audio_codec: string`
+* `filesize_bytes: int`
+* `ffmpeg_log_uri: uri`
+
+**Opcionais**
+
+* `poster_uri: uri|null`
+* `waveform_uri: uri|null`
+
+### 5.9 `review_record` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `review_id`
+* `job_id`
+* `reviewer_identity: string`
+* `action: enum["approve","reject","retry_from_step"]`
+* `reason_codes: string[]`
+* `created_at`
+
+**Opcionais**
+
+* `notes: string|null`
+* `retry_step: string|null`
+
+### 5.10 `fallback_event` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `event_id`
+* `job_id`
+* `step: string`
+* `reason_code: string`
+* `attempt: int`
+* `created_at`
+
+**Opcionais**
+
+* `scene_id: uuid|null`
+* `from_provider: string|null`
+* `to_provider: string|null`
+* `reason_detail: string|null`
+
+### 5.11 `error_log` v1.0.0
+
+**Obrigatórios**
+
+* `schema_version`
+* `error_id`
+* `job_id`
+* `step: string`
+* `severity: enum["warn","error","fatal"]`
+* `error_code: string`
+* `message: string`
+* `recoverable: bool`
+* `created_at`
+
+**Opcionais**
+
+* `scene_id: uuid|null`
+* `attempt: int|null`
+* `stacktrace_uri: uri|null`
+* `payload_snapshot_uri: uri|null`
+
+### Regra de versionamento
+
+* Mudança aditiva: `minor`.
+* Mudança breaking: `major`.
+* Loader MUST suportar `N` e `N-1`.
+
+---
+
+## 6. Prompt Engineering Surface
+
+### Princípio
+
+O pipeline MUST ser configurado por **`NichePack` + `PromptProfile`**, e não por prompts hardcoded em código. Isso é o mecanismo que permite trocar de nicho sem refatoração estrutural.
+
+### `NichePack` (config fixo por nicho)
+
+Campos:
+
+* `niche_id`
+* `description`
+* `allowed_narrative_patterns[]`
+* `forbidden_patterns[]`
+* `default_visual_style`
+* `allowed_cta_styles[]`
+* `lexicon_preference[]`
+* `reading_level`
+* `safety_notes[]`
+
+### `PromptProfile` (config por job)
+
+Campos configuráveis:
+
+* `niche_id` — default `curiosidades`
+* `tone` — default `intrigante_direto`
+* `target_duration_sec` — default `35`
+* `language` — default `pt-BR`
+* `narrative_pattern` — default `auto`
+* `surprise_level` — default `0.85`
+* `curiosity_density` — default `0.85`
+* `hook_intensity` — default `0.90`
+* `cta_style` — default `none`
+* `max_sentence_words` — default `14`
+* `scene_target_count` — default `6`
+* `history_window_days` — default `90`
+* `max_topic_similarity` — default `0.82`
+* `max_hook_similarity` — default `0.88`
+
+### Restrições
+
+* `target_duration_sec` MUST ficar entre `25` e `45`.
+* `language` do MVP MUST ser `pt-BR`.
+* `cta_style` MUST ser `none` ou `soft`.
+* `surprise_level`, `curiosity_density`, `hook_intensity` MUST estar em `0..1`.
+
+### Persistência de histórico
+
+Persistir em `topic_registry`:
+
+* `job_id`
+* `canonical_topic`
+* `title`
+* `hook`
+* `entities[]`
+* embeddings do tema e do hook
+* `approved: bool`
+* `created_at`
+
+### Estratégia para evitar repetição
+
+* comparar embeddings do tema e do hook com jobs aprovados nos últimos 90 dias;
+* aplicar Jaccard sobre bigramas do título;
+* bloquear reuso do mesmo `primary_subject + angle` acima do threshold.
+
+### Avaliação do roteiro gerado
+
+O Script Generator MUST retornar `qa_metrics` com:
+
+* `hook_score`
+* `clarity_score`
+* `information_density_score`
+* `repetition_score`
+* `ending_strength_score`
+* `estimated_duration_sec`
+* `avg_words_per_sentence`
+
+Para garantir aderência a contrato, o gerador de roteiro MUST responder em schema estrito; a documentação da OpenAI descreve Structured Outputs justamente para aderência a JSON Schema, evitando campos faltantes ou enums inválidos. ([OpenAI Plataforma][5])
+
+---
+
+## 7. Viral Script Constraints
+
+O roteiro MUST obedecer às regras abaixo.
+
+### Constraints objetivas
+
+* Hook forte nos **primeiros 3 s**.
+* Primeira sentença com **<= 12 palavras**.
+* Média de palavras por sentença **<= 14**.
+* Nenhuma sentença com **> 20** palavras.
+* Duração narrada real entre **25 e 45 s**.
+* Progressão contínua: cada beat MUST adicionar informação nova.
+* Máximo de **8%** de filler words.
+* Encerramento forte em até **3 s** finais.
+* CTA opcional e curto; se existir, MUST ter **<= 8** palavras.
+
+### Checks automáticos
+
+1. **Hook check**
+
+   * score do judge >= `0.80`
+   * primeira sentença contém surpresa, pergunta ou contraste
+
+2. **Clareza**
+
+   * `avg_words_per_sentence <= 14`
+   * `max_words_single_sentence <= 20`
+
+3. **Densidade**
+
+   * `words_per_second` real entre `2.2` e `3.8`
+   * `information_density_score >= 0.75`
+
+4. **Progressão**
+
+   * similaridade semântica entre beats consecutivos < `0.90`
+   * cada beat contém pelo menos 1 informação nova
+
+5. **Encerramento**
+
+   * `ending_strength_score >= 0.75`
+
+6. **Repetição**
+
+   * `repetition_score < 0.88`
+
+### Gate
+
+`script_gate_pass = hook && clarity && density && progression && ending && repetition`
+
+---
+
+## 8. Visual Coherence Harness
+
+### Regra de mapeamento entre cena e intenção visual
+
+Cada cena MUST ter `visual_intent` em um destes tipos:
+
+* `subject_closeup`
+* `subject_in_context`
+* `process_or_mechanism`
+* `comparison`
+* `scale_reference`
+* `historical_evocation`
+* `symbolic_fallback`
+
+### Estratégia de geração por IA
+
+* gerar 1–3 stills por cena;
+* usar prompt com:
+
+  * sujeito principal,
+  * ação/estado,
+  * contexto,
+  * estilo visual do nicho,
+  * restrições negativas (`no text`, `no watermark`, `no collage`).
+
+Para still por cena, o padrão do MVP é **Image API + portrait `1024x1536` + qualidade `medium`**. Isso reduz branching técnico e combina com Shorts verticais. ([OpenAI Plataforma][2])
+
+### Regra de fallback para banco gratuito
+
+Se `Image Generator` falhar por timeout, recusa, incoerência ou score baixo:
+
+1. buscar no Pexels com `orientation=portrait`;
+2. usar `locale=pt-BR`;
+3. guardar `attribution`;
+4. registrar `fallback_event`.
+
+A documentação da Pexels suporta esses parâmetros e exige exibição de link proeminente para o Pexels; o hub MUST exibir a atribuição no detalhe do asset. ([Pexels][3])
+
+### Critérios para rejeitar imagem inconsistente
+
+Rejeitar automaticamente se:
+
+* `semantic_match < 0.80`
+* `total_score < 0.75`
+* watermark detectado
+* texto visível irrelevante
+* rosto/objeto principal não corresponde ao `primary_subject`
+* crop 9:16 corta o sujeito principal
+* estilo visual incompatível com a cena
+
+### Processo de seleção do melhor asset
+
+Score final:
+
+* `0.45 * semantic_match`
+* `0.20 * subject_salience`
+* `0.10 * style_match`
+* `0.10 * crop_fit`
+* `0.10 * safety`
+* `-0.15 * artifact_penalty`
+* `-0.20 * text_or_watermark_penalty`
+
+### Logging de decisão
+
+Para cada cena persistir:
+
+* candidatos avaliados
+* scores por critério
+* asset vencedor
+* motivo de rejeição dos demais
+* `fallback_used: bool`
+* `fallback_reason_code`
+
+---
+
+## 9. TTS and Subtitle Harness
+
+### Provider contract
+
+O TTS MUST ser abstraído por interface:
+
+* `synthesize(request) -> narration_asset`
+* `supported_voices() -> list`
+* `healthcheck() -> status`
+
+### Requisito do MVP
+
+No MVP, o provider MUST ser **Edge TTS** com voz **`pt-BR-FranciscaNeural`**. O pacote `edge-tts` já suporta escrita conjunta de mídia e subtítulos, e `pt-BR-FranciscaNeural` consta na lista oficial de vozes. ([GitHub][4])
+
+### Input do TTS
+
+```json
+{
+  "job_id": "uuid",
+  "text": "full narration",
+  "voice": "pt-BR-FranciscaNeural",
+  "rate": "+0%",
+  "pitch": "+0Hz",
+  "volume": "+0%"
+}
+```
+
+### Output esperado
+
+```json
+{
+  "narration_id": "uuid",
+  "audio_uri": "file://...",
+  "raw_subtitles_uri": "file://.../raw.srt",
+  "duration_ms": 34780,
+  "provider": "edge_tts",
+  "voice": "pt-BR-FranciscaNeural"
+}
+```
+
+### Estratégia de alinhamento texto-áudio-timestamps
+
+1. Sintetizar áudio e SRT na mesma chamada do provider.
+2. Parsear o SRT.
+3. Normalizar tokens do roteiro e do SRT.
+4. Alinhar tokens sequencialmente.
+5. Derivar:
+
+   * timestamps das legendas,
+   * timestamps reais de cada cena via `token_start/token_end`.
+6. Exportar `.ass` para render.
+
+### Fallback de alinhamento
+
+* Retry completo do TTS.
+* Se o provider gerar áudio sem SRT utilizável, usar **ASR fallback** no áudio sintetizado apenas para timestamps.
+* Se mesmo assim `coverage_ratio < 0.95`, falha fatal.
+
+### Critérios de legibilidade das legendas
+
+* máximo **2 linhas**
+* máximo **42 caracteres por cue**
+* máximo **22 caracteres por linha**
+* duração mínima por cue: **800 ms**
+* duração máxima por cue: **2500 ms**
+* margem inferior segura: **12%** da altura
+* fonte branca com contorno preto
+* sem quebra de palavra
+
+### Tolerância máxima de dessincronização
+
+* `p95_drift_ms <= 150`
+* `max_drift_ms <= 300`
+
+---
+
+## 10. Video Composition Harness
+
+### Padrão do vídeo final
+
+* orientação: **vertical 9:16**
+* resolução: **1080x1920**
+* fps: **30**
+* container: **MP4**
+* vídeo: **H.264**
+* áudio: **AAC**
+
+### Duração alvo
+
+* default: **35 s**
+* faixa aceitável: **25–45 s**
+
+### Combinação de imagens, áudio e legendas
+
+* 1 imagem selecionada por cena
+* áudio contínuo único
+* legendas burnt-in a partir de `.ass`
+* sem música no MVP
+
+### Política de duração por cena
+
+* cena mínima: **2.5 s**
+* cena máxima: **7.0 s**
+* duração real da cena derivada do intervalo de tokens da narração
+* se cena ficar curta demais, fundir com adjacente
+* se ficar longa demais, dividir se houver subtokens suficientes; caso contrário aceitar até **8 s** com warning
+
+### Transições simples
+
+* política padrão: **corte seco**
+* nenhuma transição animada obrigatória
+* nenhum efeito complexo
+
+### Validações finais antes de marcar pronto
+
+* arquivo reproduzível
+* resolução correta
+* duração dentro do limite
+* áudio presente
+* sem cena sem asset
+* sem legenda fora da safe area
+* `render_exit_code == 0`
+
+---
+
+## 11. Job Orchestration
+
+### Modelo
+
+Orquestração por **jobs persistidos em banco** com **worker dedicado**.
+
+### Estados do job
+
+* `queued`
+* `running`
+* `waiting_review`
+* `approved`
+* `rejected`
+* `failed`
+* `cancelled`
+
+### Steps internos
+
+* `topic_plan`
+* `script`
+* `scene_plan`
+* `asset_generation`
+* `tts`
+* `subtitle_alignment`
+* `render`
+* `publish_to_review_hub`
+
+### Transições
+
+* `queued -> running`
+* `running -> waiting_review`
+* `running -> failed`
+* `waiting_review -> approved`
+* `waiting_review -> rejected`
+
+### Retries
+
+* LLM text: 2 retries
+* image IA: 1 retry antes de fallback
+* stock lookup: 2 retries
+* TTS: 2 retries
+* subtitle align: 1 retry + ASR fallback
+* render: 1 retry
+
+### Timeouts
+
+* topic/script/scene: **30 s**
+* image per cena: **45 s**
+* stock per cena: **15 s**
+* TTS: **20 s**
+* subtitle alignment: **30 s**
+* render: **120 s**
+
+### Idempotência
+
+Cada step MUST ser identificado por:
+
+* `job_id`
+* `step_name`
+* `attempt`
+* `input_hash`
+
+Se existir execução `succeeded` com o mesmo `input_hash`, o worker MUST reutilizar o artefato e não reexecutar o step.
+
+### Armazenamento de artefatos intermediários
+
+Todos os outputs de step MUST ser persistidos antes de avançar:
+
+* `request.json`
+* `topic_plan.json`
+* `script.json`
+* `scene_plan.json`
+* assets por cena
+* `narration.mp3`
+* `raw.srt`
+* `subtitles.ass`
+* `final.mp4`
+* `events.jsonl`
+* `ffmpeg.log`
+
+### Recuperação em falha parcial
+
+* Worker usa lease com heartbeat.
+* Se o worker morrer, outro worker pode reassumir quando o lease expirar.
+* Resume MUST recomeçar do último step bem-sucedido.
+* Retry manual de job rejeitado MUST criar **novo job** com `retry_of_job_id` apontando para o original.
+
+### Rastreabilidade por `job_id`
+
+Toda linha de log, evento, fallback, erro e artefato MUST carregar `job_id`.
+
+---
+
+## 12. Review Hub for Human Validation
+
+### Objetivo
+
+Ser o painel único de revisão operacional.
+
+### A tela MUST exibir no mínimo
+
+#### Lista de jobs
+
+* `job_id`
+* tema
+* nicho
+* status
+* criado em
+* duração final
+* quantidade de fallbacks
+* resultado de review
+
+#### Detalhe do job
+
+* roteiro final
+* plano de cenas
+* imagem selecionada por cena
+* badge de fallback por cena
+* áudio gerado
+* legendas
+* vídeo renderizado
+* métricas de qualidade
+* logs e erros
+
+### Organização da tela
+
+* **barra superior**: filtros e busca
+* **coluna principal**: resumo + tabs
+* **tabs**:
+
+  * `Overview`
+  * `Script`
+  * `Scenes`
+  * `Assets`
+  * `Audio & Subtitles`
+  * `Render`
+  * `Logs`
+* **painel lateral**:
+
+  * status
+  * scores
+  * fallbacks
+  * ações de review
+
+### Fluxo de atualização automática
+
+* lista de jobs: polling a cada **5 s**
+* detalhe de job em execução: polling a cada **2 s**
+* detalhe de job terminal: sem polling
+* implementação do MVP: **HTMX polling**, não WebSocket
+
+### Filtros básicos
+
+* status
+* nicho
+* fallback sim/não
+* aprovado/rejeitado
+* intervalo de datas
+* busca por `job_id` ou tema
+
+### Critérios mínimos de usabilidade
+
+* 3 cliques ou menos para chegar ao detalhe do job
+* players inline para áudio e vídeo
+* erro/fallback visível sem abrir log bruto
+* layout responsivo desktop-first
+* tempo de carregamento da lista com 100 jobs < **2 s**
+
+### Artefatos acessíveis por job
+
+* request original
+* prompt profile snapshot
+* topic plan
+* script
+* scene plan
+* candidatos e asset final por cena
+* áudio
+* raw subtitles
+* subtitles finais
+* vídeo final
+* eventos
+* erros
+* ffmpeg log
+
+---
+
+## 13. Tailscale Remote Access Harness
+
+O hub MUST ser acessível **somente** dentro da tailnet. A solução escolhida para o MVP é **Tailscale no host + `tailscale serve --bg 8080` + app ouvindo apenas em `127.0.0.1:8080`**. Tailscale Serve é o recurso certo para expor um serviço apenas à tailnet; a própria documentação diferencia isso do Funnel, que é público. A documentação também mostra que o hostname fica no domínio `*.ts.net`, que o acesso segue as regras de controle da tailnet e que `--bg` faz o Serve persistir e voltar automaticamente após reboot ou `tailscale down/up`. ([Tailscale][6])
+
+### Exposição do serviço
+
+* app web bindado em `127.0.0.1:8080`
+* Tailscale no host Linux
+* comando de exposição:
+
+  * `tailscale serve --bg 8080`
+
+A documentação de exemplos mostra exatamente o padrão de proxyar uma porta local para um URL HTTPS privado da tailnet, e o comando atual do `tailscale serve` documenta a forma de background com persistência. ([Tailscale][7])
+
+### Link interno acessível remotamente
+
+Padronizar hostname da máquina como `shorts-hub`. O URL interno será:
+
+* `https://shorts-hub.<tailnet>.ts.net`
+
+Esse formato decorre do hostname do node + domínio `ts.net` da tailnet mostrado na documentação. ([Tailscale][6])
+
+### Automação de subida
+
+1. Instalar Tailscale no host Linux.
+2. `tailscale up --auth-key=<key> --hostname=shorts-hub --advertise-tags=tag:shorts-hub`
+3. subir a stack Docker Compose
+4. executar `tailscale serve --bg 8080`
+
+A instalação e operação base em Linux são documentadas pela Tailscale; para o MVP, isso roda no host e não dentro do container. ([Tailscale][8])
+
+### Restrição de acesso
+
+* usar **Serve**, não **Funnel**
+* grants da tailnet permitindo acesso apenas a `group:shorts-reviewers`
+* tag da máquina: `tag:shorts-hub`
+* app escuta somente em loopback
+* firewall do host bloqueia qualquer acesso externo direto a 8080
+
+A Tailscale recomenda grants para novas políticas e aplica as mesmas regras de acesso ao tráfego do Serve. Além disso, a documentação de Serve recomenda que o backend escute em localhost quando usar headers de identidade. ([Tailscale][9])
+
+### Abordagem mais simples e robusta para o MVP
+
+* Tailscale **fora** dos containers
+* App **em Docker Compose**
+* Hub **sem autenticação pública própria**
+* Controle de acesso feito pela tailnet
+* Auditoria do usuário remoto via headers `Tailscale-User-Login` no futuro, se desejado; esses headers existem no Serve e devem ser confiados apenas porque o app fica em localhost. ([Tailscale][6])
+
+---
+
+## 14. Observability and Quality Gates
+
+### Logs estruturados
+
+Formato JSON por linha:
+
+* `timestamp`
+* `level`
+* `job_id`
+* `step`
+* `module`
+* `attempt`
+* `event_name`
+* `status`
+* `latency_ms`
+* `provider`
+* `input_hash`
+* `artifact_refs[]`
+* `scores`
+* `fallback_reason`
+* `error_code`
+
+### Eventos por etapa
+
+* `job.created`
+* `topic.generated`
+* `topic.rejected_repetition`
+* `script.generated`
+* `script.rewrite_requested`
+* `scene_plan.generated`
+* `asset.ai_generated`
+* `asset.stock_fallback`
+* `asset.selected`
+* `tts.generated`
+* `subtitle.aligned`
+* `render.completed`
+* `review.approved`
+* `review.rejected`
+* `job.failed`
+
+### Métricas por módulo
+
+* `jobs_total{status}`
+* `job_duration_seconds`
+* `step_duration_seconds{step}`
+* `step_retry_total{step}`
+* `fallback_total{step,reason}`
+* `asset_semantic_score`
+* `asset_total_score`
+* `subtitle_drift_ms`
+* `render_error_total`
+* `review_reject_total{reason}`
+* `cost_estimate_usd_per_job`
+
+### Quality gates por etapa
+
+#### Input gate
+
+* schema válido
+* moderação ok
+
+#### Topic gate
+
+* tema específico
+* `topic_similarity_max < 0.82`
+
+#### Script gate
+
+* item 7 integralmente aprovado
+
+#### Scene gate
+
+* 5–8 cenas
+* cobertura 100% dos tokens
+
+#### Asset gate
+
+* uma imagem selecionada por cena
+* `semantic_match >= 0.80`
+* `total_score >= 0.75`
+
+#### TTS gate
+
+* áudio reproduzível
+* duração 25–45 s
+
+#### Subtitle gate
+
+* `coverage >= 0.99`
+* `p95_drift_ms <= 150`
+
+#### Render gate
+
+* MP4 válido
+* 1080x1920
+* duração = áudio ± 0.2 s
+
+#### Review gate
+
+* aprovação humana obrigatória
+
+### Causas de rejeição
+
+* `weak_hook`
+* `repetition`
+* `visual_incoherence`
+* `subtitle_sync`
+* `audio_quality`
+* `render_issue`
+* `factual_doubt`
+* `other`
+
+---
+
+## 15. Tech Stack Decision
+
+### Decisão final
+
+**Stack escolhida para o MVP**
+
+* **Backend**: Python 3.12 + FastAPI + Pydantic 2 + SQLAlchemy 2
+* **Frontend do hub**: Jinja2 + HTMX + CSS simples
+* **Orquestração de jobs**: worker dedicado com state machine em PostgreSQL
+* **Banco de dados**: PostgreSQL 16 + pgvector
+* **Armazenamento de arquivos**: filesystem local bind-mounted
+* **Renderização**: FFmpeg CLI
+* **IA**:
+
+  * OpenAI Responses API para Topic Planner, Script Generator, Scene Planner, scorer e judge
+  * OpenAI Image API para stills
+  * OpenAI embeddings `text-embedding-3-small` para Repetition Guard
+  * Edge TTS para voz
+  * Pexels API para fallback visual
+* **Deploy**: single host Linux com Docker Compose
+* **Acesso remoto**: Tailscale host-level + Serve
+
+### Justificativa técnica por camada
+
+#### Backend
+
+FastAPI é usado apenas como API/hub. A própria documentação deixa claro que `BackgroundTasks` serve para tarefas pequenas e sugere ferramenta/processo separado quando houver computação pesada; portanto o pipeline NÃO rodará em `BackgroundTasks`, e sim em um worker dedicado. ([FastAPI][10])
+
+#### Frontend do hub
+
+Escolha: **SSR com Jinja2 + HTMX**.
+Motivo:
+
+* zero SPA complexa
+* zero build frontend obrigatório
+* polling simples
+* menor custo cognitivo
+* mesma base Python
+
+#### Orquestração
+
+Escolha: **worker próprio + state machine em Postgres**, não Celery/Redis.
+Motivo:
+
+* 1 máquina no MVP
+* rastreabilidade melhor no banco
+* resume simples por lease
+* menos moving parts
+* integração direta com quality gates
+
+#### Banco
+
+Escolha: **PostgreSQL + pgvector**.
+Motivo:
+
+* metadados, fila e histórico no mesmo lugar
+* busca vetorial de repetição sem segundo datastore
+
+#### Armazenamento
+
+Escolha: **filesystem local**.
+Motivo:
+
+* single host
+* menor custo
+* simples backup
+* sem MinIO/S3 no MVP
+
+#### Renderização
+
+Escolha: **FFmpeg direto**.
+Motivo:
+
+* robustez
+* previsibilidade
+* sem abstrações frágeis de alto nível
+
+#### Integrações de IA
+
+A OpenAI Responses API é a escolha para módulos textuais porque permite saída estruturada aderente a schema; isso é central para contratos de módulo. Para embeddings, a documentação posiciona `text-embedding-3-small` como modelo de relatedness/search de baixo custo. Para imagem, a Image API atual oferece portrait `1024x1536` e parâmetros de qualidade adequados ao caso. ([OpenAI Plataforma][5])
+
+#### TTS
+
+Escolha: **Edge TTS** por requisito e custo operacional baixo. A arquitetura, porém, desacopla o provider para permitir troca futura sem reescrever orquestração ou composer. O pacote `edge-tts` já produz áudio e subtítulos, e `FranciscaNeural` existe oficialmente na lista de vozes. ([GitHub][4])
+
+#### Deploy
+
+Escolha: **Ubuntu LTS em host único + Docker Compose**.
+Motivo:
+
+* simples
+* barato
+* reproduzível
+* bom encaixe com Tailscale no host
+
+#### Tailscale
+
+Escolha: **host-level Tailscale + `tailscale serve --bg 8080`**.
+Motivo:
+
+* acesso privado nativo à tailnet
+* HTTPS automático
+* sem expor o hub à internet pública
+* sem necessidade de reverse proxy público. ([Tailscale][6])
+
+### Alternativas rejeitadas
+
+* **React/Next.js**: complexidade excessiva para um hub interno.
+* **Celery/Redis**: infra extra desnecessária no MVP.
+* **S3/MinIO**: storage distribuído prematuro.
+* **serverless**: ruim para FFmpeg, arquivos e pipeline stateful.
+* **microserviços**: excesso de fronteiras antes da validação do produto.
+
+---
+
+## 16. Implementation Plan
+
+## Fase 1 — Fundação
+
+**Objetivo**
+Estabelecer o domínio, schemas, storage e estado de job.
+
+**Entregáveis**
+
+* repositório
+* modelos Pydantic/SQLAlchemy
+* tabelas Postgres
+* storage local versionado
+* API `POST /jobs`, `GET /jobs/:id`
+
+**Dependências**
+
+* Postgres
+* estrutura do projeto
+
+**Critérios de pronto**
+
+* criar job válido
+* persistir request
+* listar job pelo id
+
+---
+
+## Fase 2 — Pipeline básico
+
+**Objetivo**
+Ter `topic -> script -> scene_plan` funcionando.
+
+**Entregáveis**
+
+* Topic Planner
+* Script Generator
+* Repetition Guard
+* Scene Planner
+* quality gates textuais
+
+**Dependências**
+
+* Fase 1
+* OpenAI integration
+
+**Critérios de pronto**
+
+* job chega até `scene_plan.generated`
+* retries funcionando
+* schema adherence garantida
+
+---
+
+## Fase 3 — Validação de assets
+
+**Objetivo**
+Fechar coerência visual automática.
+
+**Entregáveis**
+
+* Image Generator
+* Stock Image Resolver
+* Asset Selector
+* fallback events
+* score multimodal
+
+**Dependências**
+
+* Fase 2
+* OpenAI Image API
+* Pexels API
+
+**Critérios de pronto**
+
+* cada cena termina com 1 asset selecionado ou falha explícita
+* fallback Pexels funcional
+* logs de decisão persistidos
+
+---
+
+## Fase 4 — Renderização
+
+**Objetivo**
+Fechar áudio, legenda e MP4.
+
+**Entregáveis**
+
+* TTS Generator
+* Subtitle Aligner
+* ASS formatter
+* Video Composer
+* FFmpeg logs
+
+**Dependências**
+
+* Fase 3
+* Edge TTS
+* FFmpeg
+
+**Critérios de pronto**
+
+* job gera `final.mp4`
+* legendas sincronizadas
+* vídeo tocável
+
+---
+
+## Fase 5 — Hub de revisão
+
+**Objetivo**
+Permitir revisão humana operacional.
+
+**Entregáveis**
+
+* lista de jobs
+* detalhe do job
+* filtros
+* ações `approve`, `reject`, `retry_from_step`
+
+**Dependências**
+
+* Fase 4
+
+**Critérios de pronto**
+
+* operador revisa um job completo pela UI
+* artefatos visíveis inline
+
+---
+
+## Fase 6 — Acesso via Tailscale
+
+**Objetivo**
+Expor o hub remotamente de modo privado.
+
+**Entregáveis**
+
+* Tailscale instalado no host
+* hostname fixo `shorts-hub`
+* `tailscale serve --bg 8080`
+* grants da tailnet
+
+**Dependências**
+
+* Fase 5
+
+**Critérios de pronto**
+
+* acesso remoto por URL `*.ts.net`
+* ausência de exposição pública
+
+---
+
+## Fase 7 — Endurecimento operacional
+
+**Objetivo**
+Tornar o MVP confiável em operação contínua.
+
+**Entregáveis**
+
+* métricas
+* heartbeat/lease recovery
+* backup do Postgres e artifacts
+* quotas de disco
+* dashboards mínimos
+* rate limits por provider
+
+**Dependências**
+
+* Fase 6
+
+**Critérios de pronto**
+
+* worker recupera job após crash
+* observabilidade cobre todos os steps
+* retenção de artifacts configurada
+
+---
+
+## 17. Acceptance Tests
+
+## Testes E2E
+
+### AT-E2E-001 — Geração de roteiro válido
+
+**Dado**
+
+* `niche_id="curiosidades"`
+* `seed_theme="polvos"`
+
+**Quando**
+
+* criar job
+
+**Então**
+
+* o sistema gera `script`
+* `script_gate_pass = true`
+
+### AT-E2E-002 — Não repetição de tema
+
+**Dado**
+
+* um job aprovado recente sobre “polvo muda de cor”
+* novo request próximo do mesmo tema
+
+**Quando**
+
+* criar segundo job
+
+**Então**
+
+* Repetition Guard reprova a primeira proposta
+* Topic Planner gera novo ângulo ou novo hook
+* similaridade final abaixo do threshold
+
+### AT-E2E-003 — Coerência mínima entre roteiro e cenas
+
+**Dado**
+
+* job com script válido
+
+**Quando**
+
+* Scene Planner + Asset Selector executam
+
+**Então**
+
+* todas as cenas possuem asset final
+* média `asset_semantic_score >= 0.80`
+
+### AT-E2E-004 — Fallback funcional para banco de imagens
+
+**Dado**
+
+* Image Generator indisponível ou score baixo
+
+**Quando**
+
+* executar asset step
+
+**Então**
+
+* Pexels é consultado
+* `fallback_event` é gravado
+* a cena ainda recebe asset ou falha explicitamente
+
+### AT-E2E-005 — TTS funcional
+
+**Dado**
+
+* script válido
+
+**Quando**
+
+* executar TTS
+
+**Então**
+
+* gerar `narration_asset.audio_uri`
+* `duration_ms > 0`
+
+### AT-E2E-006 — Legenda sincronizada
+
+**Dado**
+
+* áudio sintetizado
+
+**Quando**
+
+* executar Subtitle Aligner
+
+**Então**
+
+* `coverage_ratio >= 0.99`
+* `p95_drift_ms <= 150`
+
+### AT-E2E-007 — Vídeo final renderizado
+
+**Dado**
+
+* assets + áudio + legenda válidos
+
+**Quando**
+
+* renderizar
+
+**Então**
+
+* arquivo MP4 final existe
+* resolução `1080x1920`
+* vídeo reproduz
+
+### AT-E2E-008 — Job visível no hub
+
+**Dado**
+
+* job renderizado
+
+**Quando**
+
+* abrir detalhe no hub
+
+**Então**
+
+* roteiro, cenas, imagens, áudio, legendas, vídeo e logs estão acessíveis
+
+### AT-E2E-009 — Acesso remoto via Tailscale
+
+**Dado**
+
+* usuário autorizado na tailnet
+
+**Quando**
+
+* acessar o hostname `shorts-hub.<tailnet>.ts.net`
+
+**Então**
+
+* o hub abre
+* acesso direto público à internet falha
+
+## Testes por módulo
+
+### AT-MOD-001 — Topic Planner schema strict
+
+* resposta inválida do LLM MUST ser rejeitada e reexecutada
+
+### AT-MOD-002 — Repetition Guard
+
+* embeddings e Jaccard MUST detectar tema muito parecido
+
+### AT-MOD-003 — Scene Planner coverage
+
+* soma dos intervalos de tokens MUST cobrir o roteiro inteiro
+
+### AT-MOD-004 — Asset Selector reject watermark
+
+* asset com watermark MUST ser rejeitado
+
+### AT-MOD-005 — Subtitle Aligner overlap
+
+* nenhum cue MAY sobrepor outro
+
+### AT-MOD-006 — Video Composer normalize asset
+
+* imagem horizontal grande MUST virar crop-safe 9:16
+
+### AT-MOD-007 — Orchestrator recovery
+
+* após crash do worker, job MUST retomar do último step concluído
+
+---
+
+## 18. Risks and Mitigations
+
+### Risco 1 — Repetição temática
+
+**Mitigação**
+
+* embeddings + lexical similarity
+* histórico de 90 dias
+* bloqueio de hook semelhante
+
+### Risco 2 — Alucinação factual
+
+**Mitigação**
+
+* manter fact-checking fora do escopo do MVP
+* revisão humana obrigatória
+* reason code `factual_doubt`
+* evolução pós-MVP com fact verifier
+
+### Risco 3 — Imagens incoerentes
+
+**Mitigação**
+
+* score multimodal
+* fallback Pexels
+* thresholds rígidos
+* badge de fallback no hub
+
+### Risco 4 — Edge TTS mudar comportamento
+
+**Mitigação**
+
+* provider abstraction
+* subtitle aligner desacoplado
+* suporte futuro a outro TTS sem mudar orquestração
+
+### Risco 5 — Falhas de render
+
+**Mitigação**
+
+* asset normalization prévia
+* retry único
+* ffmpeg log persistido
+* validação técnica antes de `waiting_review`
+
+### Risco 6 — Crescimento de disco
+
+**Mitigação**
+
+* retenção por dias
+* cleanup de candidates não selecionados
+* quotas por job
+
+### Risco 7 — Exposição indevida do hub
+
+**Mitigação**
+
+* loopback only
+* Tailscale Serve, não Funnel
+* grants restritivos
+* firewall no host
+
+### Risco 8 — Custos de IA variáveis
+
+**Mitigação**
+
+* limitar cenas a 5–8
+* 1–3 imagens por cena
+* `text-embedding-3-small`
+* retries limitados
+* custo estimado por job em observabilidade
+
+---
+
+## 19. Post-MVP Evolution
+
+Extensões futuras sem quebrar a simplicidade do MVP:
+
+* múltiplos nichos via novos `NichePack`s
+* múltiplas vozes e idiomas
+* motion leve por cena
+* música de fundo adaptativa
+* publicação automática em YouTube
+* ranking por performance real
+* reuso e cache de assets
+* fact-checking automatizado
+* thumbnails
+* templates de CTA por canal
+* A/B testing de hooks
+* storage em S3
+* multi-host worker pool
+* autenticação adicional dentro do hub usando headers de identidade da Tailscale
+
+### Conclusão operacional
+
+A decisão correta para o MVP é um sistema **single-host, modular, com worker dedicado, contratos rígidos, gates objetivos e revisão humana obrigatória**. O desenho acima fecha as decisões centrais: stack, fluxo, contratos, schemas, fallbacks, observabilidade e acesso remoto privado.

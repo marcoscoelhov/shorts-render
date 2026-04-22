@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shorts Generator - Review Hub</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f0f0f; color: #fff; }
+        .container { max-width: 1400px; margin: 0 auto; padding: 20px; }
+        header { display: flex; justify-content: space-between; align-items: center; padding: 20px 0; border-bottom: 1px solid #333; }
+        h1 { font-size: 24px; font-weight: 600; }
+        .filters { display: flex; gap: 12px; padding: 20px 0; flex-wrap: wrap; }
+        select, input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #333; background: #1a1a1a; color: #fff; }
+        button { background: #ff0000; border: none; cursor: pointer; }
+        button:hover { background: #cc0000; }
+        button.secondary { background: #333; }
+        button.secondary:hover { background: #444; }
+        .job-list { display: grid; gap: 12px; }
+        .job-card { background: #1a1a1a; border-radius: 8px; padding: 16px; cursor: pointer; transition: background 0.2s; }
+        .job-card:hover { background: #252525; }
+        .job-header { display: flex; justify-content: space-between; margin-bottom: 8px; }
+        .job-id { font-family: monospace; font-size: 12px; color: #888; }
+        .status { padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: 500; }
+        .status-queued { background: #444; }
+        .status-running { background: #0066cc; }
+        .status-waiting_review { background: #ff9900; }
+        .status-approved { background: #00cc66; }
+        .status-rejected { background: #cc0000; }
+        .status-failed { background: #660066; }
+        .job-theme { font-size: 16px; font-weight: 500; margin-bottom: 4px; }
+        .job-meta { font-size: 12px; color: #888; }
+        .badge { display: inline-block; padding: 2px 6px; border-radius: 3px; font-size: 10px; background: #333; margin-left: 8px; }
+        .badge-fallback { background: #ff6600; }
+        .loading { text-align: center; padding: 40px; color: #888; }
+        .job-detail { display: none; }
+        .job-detail.active { display: block; }
+        .tabs { display: flex; gap: 4px; border-bottom: 1px solid #333; margin: 20px 0; }
+        .tab { padding: 8px 16px; cursor: pointer; border: none; background: transparent; color: #888; }
+        .tab.active { color: #fff; border-bottom: 2px solid #ff0000; }
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+        .video-player { width: 100%; max-width: 400px; border-radius: 8px; overflow: hidden; background: #000; }
+        .scene-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
+        .scene-card { background: #252525; border-radius: 8px; overflow: hidden; }
+        .scene-card img { width: 100%; aspect-ratio: 9/16; object-fit: cover; }
+        .scene-info { padding: 12px; font-size: 14px; }
+        .script-text { white-space: pre-wrap; font-size: 14px; line-height: 1.6; }
+        .logs { font-family: monospace; font-size: 12px; background: #0a0a0a; padding: 12px; border-radius: 8px; overflow-x: auto; max-height: 400px; overflow-y: auto; }
+        .action-buttons { display: flex; gap: 12px; margin: 20px 0; }
+        .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
+        .metric-card { background: #1a1a1a; padding: 12px; border-radius: 8px; text-align: center; }
+        .metric-value { font-size: 24px; font-weight: 600; }
+        .metric-label { font-size: 12px; color: #888; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Shorts Generator</h1>
+            <span id="stats"></span>
+        </header>
+
+        <div class="filters">
+            <select id="statusFilter">
+                <option value="">Todos Status</option>
+                <option value="queued">Na Fila</option>
+                <option value="running">Em Execução</option>
+                <option value="waiting_review">Aguardando Revisão</option>
+                <option value="approved">Aprovado</option>
+                <option value="rejected">Rejeitado</option>
+                <option value="failed">Falhou</option>
+            </select>
+            <select id="nicheFilter">
+                <option value="">Todos Nichos</option>
+                <option value="curiosidades">Curiosidades</option>
+            </select>
+            <input type="text" id="searchInput" placeholder="Buscar por ID ou tema...">
+            <button onclick="loadJobs()">Filtrar</button>
+        </div>
+
+        <div id="jobList" class="job-list">
+            <div class="loading">Carregando...</div>
+        </div>
+
+        <div id="jobDetail" class="job-detail"></div>
+    </div>
+
+    <script>
+        let currentJobs = [];
+        let currentJobId = null;
+
+        async function loadJobs() {
+            const status = document.getElementById('statusFilter').value;
+            const niche = document.getElementById('nicheFilter').value;
+
+            let url = '/api/jobs?limit=100';
+            if (status) url += '&status=' + status;
+            if (niche) url += '&niche_id=' + niche;
+
+            try {
+                const res = await fetch(url);
+                const data = await res.json();
+                currentJobs = data.jobs || [];
+                renderJobList(currentJobs);
+            } catch (e) {
+                document.getElementById('jobList').innerHTML = '<div class="loading">Erro ao carregar jobs</div>';
+            }
+        }
+
+        function renderJobList(jobs) {
+            const container = document.getElementById('jobList');
+            if (!jobs.length) {
+                container.innerHTML = '<div class="loading">Nenhum job encontrado</div>';
+                return;
+            }
+
+            container.innerHTML = jobs.map(job => `
+                <div class="job-card" onclick="showJobDetail('${job.job_id}')">
+                    <div class="job-header">
+                        <span class="job-id">${job.job_id.substring(0, 8)}...</span>
+                        <span class="status status-${job.status}">${job.status.replace('_', ' ')}</span>
+                    </div>
+                    <div class="job-theme">${job.niche_id} - ${job.target_duration_sec}s</div>
+                    <div class="job-meta">
+                        Criado em ${new Date(job.created_at).toLocaleString('pt-BR')}
+                        ${job.current_step ? ' - ' + job.current_step : ''}
+                    </div>
+                </div>
+            `).join('');
+
+            document.getElementById('stats').textContent = `${jobs.length} jobs`;
+        }
+
+        async function showJobDetail(jobId) {
+            currentJobId = jobId;
+            try {
+                const res = await fetch('/api/jobs/' + jobId);
+                const job = await res.json();
+                const artifacts = await fetch('/api/jobs/' + jobId + '/artifacts').then(r => r.json());
+
+                let renderSection = '';
+                if (artifacts.render) {
+                    renderSection = `
+                        <h3>Vídeo Final</h3>
+                        <video class="video-player" controls src="/artifacts/${artifacts.render.video_uri}"></video>
+                    `;
+                }
+
+                let actionButtons = '';
+                if (job.status === 'waiting_review') {
+                    actionButtons = `
+                        <div class="action-buttons">
+                            <button onclick="approveJob('${jobId}')">Aprovar</button>
+                            <button class="secondary" onclick="rejectJob('${jobId}')">Rejeitar</button>
+                            <button class="secondary" onclick="retryJob('${jobId}')">Retry do Step</button>
+                        </div>
+                    `;
+                }
+
+                let fallbackBadge = '';
+                if (artifacts.fallback_count > 0) {
+                    fallbackBadge = `<span class="badge badge-fallback">${artifacts.fallback_count} fallbacks</span>`;
+                }
+
+                document.getElementById('jobDetail').innerHTML = `
+                    <button onclick="hideJobDetail()" style="margin-bottom: 16px; background: #333;">← Voltar</button>
+                    ${fallbackBadge}
+                    <h2 style="margin: 16px 0;">${artifacts.topic_request?.seed_theme || 'N/A'}</h2>
+                    <p><strong>Status:</strong> <span class="status status-${job.status}">${job.status}</span></p>
+                    <p><strong>Criado em:</strong> ${new Date(job.created_at).toLocaleString('pt-BR')}</p>
+                    <p><strong>Step atual:</strong> ${job.current_step || 'N/A'}</p>
+                    ${job.quality_summary ? `
+                        <div class="metrics">
+                            ${Object.entries(job.quality_summary).map(([k, v]) => `
+                                <div class="metric-card">
+                                    <div class="metric-value">${typeof v === 'number' ? v.toFixed(2) : v}</div>
+                                    <div class="metric-label">${k}</div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    ` : ''}
+                    ${renderSection}
+                    ${actionButtons}
+
+                    <div class="tabs">
+                        <button class="tab active" onclick="showTab('overview')">Overview</button>
+                        <button class="tab" onclick="showTab('script')">Roteiro</button>
+                        <button class="tab" onclick="showTab('scenes')">Cenas</button>
+                        <button class="tab" onclick="showTab('assets')">Assets</button>
+                        <button class="tab" onclick="showTab('audio')">Áudio</button>
+                        <button class="tab" onclick="showTab('logs')">Logs</button>
+                    </div>
+
+                    <div id="tab-overview" class="tab-content active">
+                        <h3>Informações do Job</h3>
+                        <p><strong>Nicho:</strong> ${job.niche_id}</p>
+                        <p><strong>Idioma:</strong> ${job.language}</p>
+                        <p><strong>Duração alvo:</strong> ${job.target_duration_sec}s</p>
+                        ${artifacts.fallback_count !== undefined ? `<p><strong>Fallbacks:</strong> ${artifacts.fallback_count}</p>` : ''}
+                    </div>
+
+                    <div id="tab-script" class="tab-content">
+                        ${artifacts.script ? `
+                            <h3>${artifacts.script.title}</h3>
+                            <p><strong>Hook:</strong></p>
+                            <p style="color: #ff9900; font-size: 18px; font-weight: 600;">${artifacts.script.hook}</p>
+                            <p style="margin-top: 16px;"><strong>Roteiro Completo:</strong></p>
+                            <p class="script-text">${artifacts.script.full_narration}</p>
+                            ${artifacts.script.body_beats?.length ? `
+                                <p style="margin-top: 16px;"><strong>Pontos-Chave:</strong></p>
+                                <ul style="margin-left: 20px;">
+                                    ${artifacts.script.body_beats.map(b => `<li>${b}</li>`).join('')}
+                                </ul>
+                            ` : ''}
+                            ${artifacts.script.ending ? `
+                                <p style="margin-top: 16px;"><strong>Encerramento:</strong> ${artifacts.script.ending}</p>
+                            ` : ''}
+                        ` : '<p>Roteiro não disponível</p>'}
+                    </div>
+
+                    <div id="tab-scenes" class="tab-content">
+                        ${artifacts.scene_plan ? `
+                            <p><strong>Total de cenas:</strong> ${artifacts.scene_plan.length}</p>
+                            <div class="scene-grid" style="margin-top: 16px;">
+                                ${artifacts.scene_plan.map((scene, i) => {
+                                    const asset = artifacts.assets?.find(a => a.scene_id === scene.scene_id);
+                                    return `
+                                        <div class="scene-card">
+                                            <img src="${asset ? '/artifacts/' + asset.uri : '/artifacts/placeholder.png'}" alt="Scene ${i+1}">
+                                            <div class="scene-info">
+                                                <p><strong>Cena ${i+1}</strong></p>
+                                                <p style="color: #888;">${scene.visual_intent}</p>
+                                                <p style="margin-top: 8px;">${scene.narration_text.substring(0, 60)}...</p>
+                                                <p style="margin-top: 4px; font-size: 12px; color: #666;">
+                                                    ${scene.token_start}-${scene.token_end} | ~${scene.estimated_duration_sec?.toFixed(1) || '?'}s
+                                                </p>
+                                            </div>
+                                        </div>
+                                    `;
+                                }).join('')}
+                            </div>
+                        ` : '<p>Cenas não disponíveis</p>'}
+                    </div>
+
+                    <div id="tab-assets" class="tab-content">
+                        ${artifacts.assets?.length ? `
+                            <p><strong>Total de assets:</strong> ${artifacts.assets.length}</p>
+                            <div class="scene-grid" style="margin-top: 16px;">
+                                ${artifacts.assets.map((a, i) => `
+                                    <div class="scene-card">
+                                        <img src="/artifacts/${a.uri}" alt="Asset ${i+1}" style="aspect-ratio: 9/16; object-fit: cover;">
+                                        <div class="scene-info">
+                                            <p><strong>Provider:</strong> ${a.provider}</p>
+                                            <p><strong>Selecionado:</strong> ${a.selected ? 'Sim' : 'Não'}</p>
+                                            ${a.scores?.total_score ? `<p><strong>Score:</strong> ${a.scores.total_score.toFixed(2)}</p>` : ''}
+                                        </div>
+                                    </div>
+                                `).join('')}
+                            </div>
+                        ` : '<p>Assets não disponíveis</p>'}
+                    </div>
+
+                    <div id="tab-audio" class="tab-content">
+                        ${artifacts.narration ? `
+                            <audio controls style="width: 100%; max-width: 400px;">
+                                <source src="/artifacts/${artifacts.narration.audio_uri}" type="audio/mpeg">
+                            </audio>
+                            <p style="margin-top: 12px;"><strong>Duração:</strong> ${(artifacts.narration.duration_ms / 1000).toFixed(1)}s</p>
+                        ` : '<p>Áudio não disponível</p>'}
+                        ${artifacts.subtitles ? `
+                            <p style="margin-top: 16px;"><strong>Legendas:</strong></p>
+                            <p>Coverage: ${(artifacts.subtitles.coverage_ratio * 100).toFixed(1)}%</p>
+                        ` : ''}
+                    </div>
+
+                    <div id="tab-logs" class="tab-content">
+                        <pre class="logs">Logs detalhados em breve...
+社会经济
+Job ID: ${jobId}
+Status: ${job.status}
+Created: ${new Date(job.created_at).toISOString()}</pre>
+                    </div>
+                `;
+                document.getElementById('jobDetail').classList.add('active');
+                document.getElementById('jobList').style.display = 'none';
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        function hideJobDetail() {
+            document.getElementById('jobDetail').classList.remove('active');
+            document.getElementById('jobList').style.display = 'block';
+            currentJobId = null;
+        }
+
+        function showTab(tabName) {
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+            document.getElementById('tab-' + tabName).classList.add('active');
+            event.target.classList.add('active');
+        }
+
+        async function approveJob(jobId) {
+            if (confirm('Aprovar este job?')) {
+                await fetch('/api/jobs/' + jobId + '/approve', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reviewer_identity: 'operator' })
+                });
+                hideJobDetail();
+                loadJobs();
+            }
+        }
+
+        async function rejectJob(jobId) {
+            const reason = prompt('Código de rejeição (weak_hook, repetition, visual_incoherence, subtitle_sync, audio_quality, render_issue, factual_doubt, other):');
+            if (reason) {
+                await fetch('/api/jobs/' + jobId + '/reject', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reviewer_identity: 'operator', reason_codes: [reason] })
+                });
+                hideJobDetail();
+                loadJobs();
+            }
+        }
+
+        async function retryJob(jobId) {
+            const step = prompt('Step para retry (topic_plan, script, scene_plan, asset_generation, tts, subtitle_alignment, render):');
+            if (step) {
+                await fetch('/api/jobs/' + jobId + '/retry?step=' + step, { method: 'POST' });
+                hideJobDetail();
+                loadJobs();
+            }
+        }
+
+        // Polling for job status updates
+        loadJobs();
+        setInterval(() => {
+            if (!currentJobId) {
+                loadJobs();
+            } else {
+                // Refresh current job detail
+                showJobDetail(currentJobId);
+            }
+        }, 5000);
+    </script>
+</body>
+</html>

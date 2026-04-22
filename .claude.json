@@ -1,0 +1,2 @@
+# Environment
+export const skipMcpSpawn = true;
